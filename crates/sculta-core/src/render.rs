@@ -112,6 +112,47 @@ impl TriCoverage {
     }
 }
 
+// Screen barycentrics are proportional to opposite edge functions. Weight each
+// by reciprocal eye distance before normalizing, in raster order.
+struct PerspectivePaint {
+    edges: [[f64; 3]; 3],
+    rgb: [[f32; 3]; 3],
+}
+
+impl PerspectivePaint {
+    fn new(frame: &Frame, p: [[f32; 3]; 3], rgb: [[f32; 3]; 3], sign: f32) -> Option<Self> {
+        if p[0][2] == p[1][2] && p[1][2] == p[2][2] {
+            return None;
+        }
+        let edges = std::array::from_fn(|i| {
+            let [ax, ay, _] = p[(i + 1) % 3].map(f64::from);
+            let [bx, by, _] = p[(i + 2) % 3].map(f64::from);
+            let k = frame.reciprocal_distance(p[i][2]) * f64::from(sign);
+            [(ay - by) * k, (bx - ax) * k, (ax * by - ay * bx) * k]
+        });
+        Some(Self { edges, rgb })
+    }
+
+    fn sample(&self, x: usize, y: i32) -> [f32; 3] {
+        // Evaluate at the pixel centre in f64 to avoid accumulating scanline error.
+        // Snapped coverage may admit a centre just outside an unsnapped edge.
+        let [a, b, c] = self.edges.map(|[dx, dy, k]| {
+            (dx * (x as f64 + 0.5) + dy * (f64::from(y) + 0.5) + k).max(0.)
+        });
+        let scale = (a + b + c).recip();
+        let [u, v] = [(b * scale) as f32, (c * scale) as f32];
+        let [r0, r1, r2] = self.rgb;
+        std::array::from_fn(|i| {
+            (r0[i] + u * (r1[i] - r0[i]) + v * (r2[i] - r0[i])).clamp(0., 255.)
+        })
+    }
+
+    fn four(&self, x: usize, y: i32) -> [[f32; 4]; 3] {
+        let pixels: [_; 4] = std::array::from_fn(|i| self.sample(x + i, y));
+        std::array::from_fn(|i| pixels.map(|p| p[i]))
+    }
+}
+
 // PNG stores straight colour. Weight the source by its share of output opacity.
 fn blend_pixel(dst: &mut [u8], opacity: Option<&mut u8>, src: [f32; 3], a: f32) {
     let (src_weight, dst_weight) = match opacity {
@@ -125,6 +166,20 @@ fn blend_pixel(dst: &mut [u8], opacity: Option<&mut u8>, src: [f32; 3], a: f32) 
     };
     for i in 0..3 {
         dst[i] = (src[i] * src_weight + dst[i] as f32 * dst_weight).clamp(0.0, 255.0) as u8;
+    }
+}
+
+// Anchor the screen-space gradients at the farthest perspective vertex.
+// A near-plane vertex can project hundreds of thousands of pixels away.
+// Subtracting it from both far vertices loses their separation in f32.
+// Rotate the attributes together to preserve winding and corner colours.
+fn raster_order(z0: f32, z1: f32, z2: f32) -> [usize; 3] {
+    if z0 >= 0.0 || z0 >= z1.max(z2) {
+        [0, 1, 2]
+    } else if z1 >= z2 {
+        [1, 2, 0]
+    } else {
+        [2, 0, 1]
     }
 }
 
@@ -161,7 +216,7 @@ impl Framebuffer {
         if self.zbuf.len() != z_len {
             self.zbuf.resize(z_len, 2.0);
         }
-        // Valid projected depth is strictly in [0.0, 1.0]; 2.0 is finite sentinel for fast branchless SSAO.
+        // Depth spans [-1, 0] in perspective and [0, 1] otherwise. Keep 2 as the SSAO sentinel.
         self.zbuf.fill(2.0);
     }
 
@@ -187,6 +242,8 @@ impl Framebuffer {
         color: [u8; 3],
         vp: (i32, i32, i32, i32), // (x0, y0, x1, y1)
     ) {
+        let order = raster_order(p0[2], p1[2], p2[2]);
+        let [p0, p1, p2] = order.map(|i| [p0, p1, p2][i]);
         let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
         let abs_area = area.abs();
         if abs_area < 1e-4 {
@@ -298,6 +355,7 @@ impl Framebuffer {
     )]
     fn raster_tri_gouraud(
         &mut self,
+        paint_frame: Option<&Frame>,
         p0: [f32; 3],
         p1: [f32; 3],
         p2: [f32; 3],
@@ -306,6 +364,9 @@ impl Framebuffer {
         c2: [f32; 3],
         vp: (i32, i32, i32, i32),
     ) {
+        let order = raster_order(p0[2], p1[2], p2[2]);
+        let [p0, p1, p2] = order.map(|i| [p0, p1, p2][i]);
+        let [c0, c1, c2] = order.map(|i| [c0, c1, c2][i]);
         let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
         let abs_area = area.abs();
         if abs_area < 1e-4 {
@@ -338,6 +399,7 @@ impl Framebuffer {
         let dz_dx = e1_dx * dz_dw1 + e2_dx * dz_dw2;
         let dz_dy = e1_dy * dz_dw1 + e2_dy * dz_dw2;
 
+        let paint = paint_frame.and_then(|f| PerspectivePaint::new(f, [p0, p1, p2], [c0, c1, c2], sign));
         let dr_dw1 = (c1[0] - c0[0]) * inv_area_s;
         let dr_dw2 = (c2[0] - c0[0]) * inv_area_s;
         let dr_dx = e1_dx * dr_dw1 + e2_dx * dr_dw2;
@@ -399,9 +461,10 @@ impl Framebuffer {
                                 F32x4::select(pass, z_v, zcur)
                                     .store_slice(&mut z_slice[dx..dx + 4]);
                             }
-                            let ra = r_v.clamp(zero4, c255_4).to_array();
-                            let ga = g_v.clamp(zero4, c255_4).to_array();
-                            let ba = b_v.clamp(zero4, c255_4).to_array();
+                            let [ra, ga, ba] = match &paint {
+                                Some(p) => p.four(x0u + dx, y),
+                                None => [r_v, g_v, b_v].map(|v| v.clamp(zero4, c255_4).to_array()),
+                            };
                             if mask == 0xF {
                                 let ci = dx * 3;
                                 rgb_slice[ci] = ra[0] as u8;
@@ -444,9 +507,11 @@ impl Framebuffer {
                         if z < z_slice[dx] {
                             z_slice[dx] = z;
                             let ci = dx * 3;
-                            rgb_slice[ci] = r.clamp(0.0, 255.0) as u8;
-                            rgb_slice[ci + 1] = g.clamp(0.0, 255.0) as u8;
-                            rgb_slice[ci + 2] = b.clamp(0.0, 255.0) as u8;
+                            let rgb = match &paint {
+                                Some(p) => p.sample(x0u + dx, y),
+                                None => [r, g, b].map(|v| v.clamp(0.0, 255.0)),
+                            };
+                            rgb_slice[ci..ci + 3].copy_from_slice(&rgb.map(|v| v as u8));
                         }
                         z += dz_dx;
                         r += dr_dx;
@@ -470,6 +535,7 @@ impl Framebuffer {
     )]
     fn raster_tri_blend(
         &mut self,
+        paint_frame: Option<&Frame>,
         p0: [f32; 3],
         p1: [f32; 3],
         p2: [f32; 3],
@@ -483,6 +549,9 @@ impl Framebuffer {
         if a <= 1e-4 {
             return;
         }
+        let order = raster_order(p0[2], p1[2], p2[2]);
+        let [p0, p1, p2] = order.map(|i| [p0, p1, p2][i]);
+        let [c0, c1, c2] = order.map(|i| [c0, c1, c2][i]);
         let area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
         let abs_area = area.abs();
         if abs_area < 1e-4 {
@@ -515,6 +584,7 @@ impl Framebuffer {
         let dz_dx = e1_dx * dz_dw1 + e2_dx * dz_dw2;
         let dz_dy = e1_dy * dz_dw1 + e2_dy * dz_dw2;
 
+        let paint = paint_frame.and_then(|f| PerspectivePaint::new(f, [p0, p1, p2], [c0, c1, c2], sign));
         let dr_dw1 = (c1[0] - c0[0]) * inv_area_s;
         let dr_dw2 = (c2[0] - c0[0]) * inv_area_s;
         let dr_dx = e1_dx * dr_dw1 + e2_dx * dr_dw2;
@@ -569,9 +639,10 @@ impl Framebuffer {
                         let zcur = F32x4::load_slice(&z_slice[dx..dx + 4]);
                         let mask = z_v.lt(zcur).bitmask();
                         if mask != 0 {
-                            let ra = r_v.clamp(zero4, c255_4).to_array();
-                            let ga = g_v.clamp(zero4, c255_4).to_array();
-                            let ba = b_v.clamp(zero4, c255_4).to_array();
+                            let [ra, ga, ba] = match &paint {
+                                Some(p) => p.four(x0u + dx, y),
+                                None => [r_v, g_v, b_v].map(|v| v.clamp(zero4, c255_4).to_array()),
+                            };
                             for lane in 0..4 {
                                 if (mask & (1 << lane)) != 0 {
                                     let ci = (dx + lane) * 3;
@@ -603,7 +674,10 @@ impl Framebuffer {
                             blend_pixel(
                                 &mut rgb_slice[ci..ci + 3],
                                 self.alpha.get_mut(row + x0u + dx),
-                                [r, g, b].map(|v| v.clamp(0.0, 255.0)),
+                                match &paint {
+                                    Some(p) => p.sample(x0u + dx, y),
+                                    None => [r, g, b].map(|v| v.clamp(0.0, 255.0)),
+                                },
                                 a,
                             );
                         }
@@ -851,6 +925,45 @@ mod look_at_camera_tests {
     }
 
     #[test]
+    fn perspective_keeps_the_nearer_rail_in_front_of_a_wall() {
+        let mut mesh = PolyMesh::new();
+        for (size, center, color) in [
+            ([0.14, 10., 2.7], [1.24, 4., 1.47], [1., 0., 0., 1.]),
+            ([0.12, 7.5, 0.54], [1.1, 4.25, 1.5], [0., 1., 0., 1.]),
+        ] {
+            let mut part = make_box(size[0], size[1], size[2], 0);
+            part.translate(Vec3::from_array(center));
+            let mat = part.add_material(crate::mesh::Material { color, ..Default::default() });
+            for face in &mut part.faces {
+                face.mat_id = mat;
+            }
+            mesh.append_mesh(&part);
+        }
+        for distance in [5., 1., 4., 6.] {
+            let c = Camera {
+                eye: [0., 2.5, 1.5],
+                target: [0., 2.5 + distance, 1.5],
+                width: 640,
+                height: 360,
+                ortho_height: None,
+                fov_y_degrees: Some(54.),
+                ..camera()
+            };
+            render_camera_png_bytes(&mesh, &c).expect("render rail");
+            // These rays hit the green face at x = 1.04 before the red wall at x = 1.17.
+            RENDER_POOL.with(|pool| {
+                let fb = pool.borrow();
+                for y in 165..195 {
+                    for x in 495..545 {
+                        let i = (y * fb.w + x) * 3;
+                        assert!(fb.rgb[i + 1] > fb.rgb[i], "wall at ({x}, {y}), target {distance}");
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn free_camera_clips_geometry_behind_the_eye() {
         let mesh = make_box(2., 2., 2., 0);
         let mut c = camera();
@@ -866,6 +979,43 @@ mod look_at_camera_tests {
         c.target = [0., 5., 0.];
         render_camera_png_bytes(&mesh, &c).unwrap();
         RENDER_POOL.with(|p| assert!(p.borrow().zbuf.iter().all(|&d| d == 2.)));
+    }
+
+    #[test]
+    fn perspective_paint_midpoint_stays_on_the_surface() {
+        // At x = 1, the ray 40 pixels right of centre hits y = 120 / 40 = 3,
+        // halfway between y = 1 and 5. Try both diagonals and both paint passes.
+        let c = Camera {
+            eye: [0.; 3], target: [0., 1., 0.], width: 361, height: 240,
+            ortho_height: None, fov_y_degrees: Some(90.), ..camera()
+        };
+        let mut mesh = PolyMesh::new();
+        mesh.verts = vec![
+            Vec3::new(1., 1., -1.), Vec3::new(1., 1., 1.),
+            Vec3::new(1., 5., 1.), Vec3::new(1., 5., -1.),
+        ];
+        for alpha in [1., 0.5] {
+            for diagonal in 0..2 {
+                mesh.faces.clear();
+                for mut indices in [[0, 1, 2], [0, 2, 3]] {
+                    indices = indices.map(|i| (i + diagonal) % 4);
+                    let fi = mesh.add_face(indices.to_vec(), 0, None);
+                    mesh.faces[fi].colors = indices.map(|i| {
+                        if i < 2 { [0., 0., 1., alpha] } else { [1., 0., 0., alpha] }
+                    }).to_vec();
+                }
+                render_camera_png_bytes(&mesh, &c).expect("render painted surface");
+                RENDER_POOL.with(|pool| {
+                    let fb = pool.borrow();
+                    for y in 105..135 {
+                        let sample = |x: usize, k: usize| fb.rgb[(y * fb.w + x) * 3 + k] as f32;
+                        let paint = |k| sample(220, k) - (1. - alpha) * sample(10, k);
+                        let (r, b) = (paint(0), paint(2));
+                        assert!(r + b > 30. && (r - b).abs() <= 2., "{alpha} {diagonal} {y}: {r} {b}");
+                    }
+                });
+            }
+        }
     }
 
     #[test]
@@ -950,7 +1100,7 @@ mod look_at_camera_tests {
                 fb.reset(9, 9);
                 fb.rgb.fill(200);
                 for [p, q, r] in triangles {
-                    fb.raster_tri_blend(p, q, r, black, black, black, 0.5, (0, 0, 9, 9));
+                    fb.raster_tri_blend(None, p, q, r, black, black, black, 0.5, (0, 0, 9, 9));
                 }
                 // Uncovered channels stay at 200 and double-blended channels fall to 50.
                 assert!(fb.rgb.iter().all(|&v| v == 100));
@@ -1213,6 +1363,9 @@ fn render_framebuffer(
             let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
             let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
 
+            let paint_frame = |t: &RenderTri| {
+                frame.filter(|f| f.perspective && (t.base[0] != t.base[1] || t.base[1] != t.base[2]))
+            };
             let depths = blend::depths(mesh, &blend_faces, &proj_verts);
             let mut translucent_indices = Vec::new();
             for (ti, t) in tris.iter().enumerate() {
@@ -1248,6 +1401,7 @@ fn render_framebuffer(
                         ]
                     };
                     fb.raster_tri_gouraud(
+                        paint_frame(t),
                         p0,
                         p1,
                         p2,
@@ -1273,7 +1427,7 @@ fn render_framebuffer(
                         fb.raster_tri(p0, p1, p2, col(t.base[0]).map(|c| c as u8), *vp);
                     } else {
                         let [c0, c1, c2] = t.base.map(col);
-                        fb.raster_tri_gouraud(p0, p1, p2, c0, c1, c2, *vp);
+                        fb.raster_tri_gouraud(paint_frame(t), p0, p1, p2, c0, c1, c2, *vp);
                     }
                 }
             }
@@ -1325,7 +1479,7 @@ fn render_framebuffer(
                     };
                     let n = if t.is_smooth { t.corner_n } else { [t.face_n; 3] };
                     let (c0, c1, c2) = (shade(n[0], t.base[0]), shade(n[1], t.base[1]), shade(n[2], t.base[2]));
-                    fb.raster_tri_blend(p0, p1, p2, c0, c1, c2, t.alpha, *vp);
+                    fb.raster_tri_blend(paint_frame(t), p0, p1, p2, c0, c1, c2, t.alpha, *vp);
                 }
             }
 

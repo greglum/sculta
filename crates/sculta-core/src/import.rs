@@ -59,10 +59,20 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     let mut weld: HashMap<(u64, u64, u64), usize> = HashMap::new();
 
     let mut face_count = 0;
-    for line in text.lines() {
-        let l = line.split('#').next().unwrap_or("").trim();
-        if l.is_empty() {
-            continue;
+    let mut lines = text.lines();
+    let mut continued = String::new();
+    while let Some(line) = lines.next() {
+        // OBJ records can span physical lines. Only copy records that actually wrap.
+        let mut l = obj_line(line);
+        continued.clear();
+        while let Some(prefix) = l.strip_suffix('\\') {
+            continued.push_str(prefix);
+            continued.push(' ');
+            l = obj_line(lines.next().ok_or("OBJ unfinished line continuation")?);
+        }
+        if !continued.is_empty() {
+            continued.push_str(l);
+            l = &continued;
         }
         let mut parts = l.split_whitespace();
         let Some(tag) = parts.next() else { continue };
@@ -126,6 +136,10 @@ pub fn read_obj_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
     }
     ensure_outward_winding_if_closed(&mut mesh);
     Ok(mesh)
+}
+
+fn obj_line(line: &str) -> &str {
+    line.split('#').next().unwrap_or("").trim_end()
 }
 
 /// Import a binary or ASCII `.stl` mesh from bytes with automatic vertex welding.
@@ -431,7 +445,15 @@ pub fn read_glb_bytes(bytes: &[u8]) -> Result<PolyMesh, String> {
 
 /// Import a glTF 2.0 binary `.glb` mesh from bytes with an optional explicit `yup` axis override.
 pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Result<PolyMesh, String> {
-    read_glb_geometry(bytes, yup_override, false, None)?
+    read_glb_with_warnings(bytes, yup_override, &mut GlbImportWarnings::default())
+}
+
+pub(crate) fn read_glb_with_warnings(
+    bytes: &[u8],
+    yup_override: Option<bool>,
+    warnings: &mut GlbImportWarnings,
+) -> Result<PolyMesh, String> {
+    read_glb_geometry(bytes, yup_override, false, None, warnings)?
         .pop()
         .map(|(_, _, mesh)| mesh)
         .ok_or_else(|| "GLB contained no triangle meshes".into())
@@ -449,7 +471,7 @@ pub fn read_glb_parts_with_groups(
     bytes: &[u8],
     yup_override: Option<bool>,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
-    read_glb_geometry(bytes, yup_override, true, None)
+    read_glb_geometry(bytes, yup_override, true, None, &mut GlbImportWarnings::default())
 }
 
 fn is_helper_node(name: &str) -> bool {
@@ -459,8 +481,25 @@ fn is_helper_node(name: &str) -> bool {
     })
 }
 
+/// Rows of a 2D affine UV transform: `u' = r[0]*u + r[1]*v + r[2]` for each row `r`.
+type UvTransform = [[f64; 3]; 2];
+
+/// `KHR_texture_transform` on a glTF `textureInfo` as `offset * rotation * scale` in the file's
+/// UV space (V down); the identity without the extension.
+fn texture_transform(info: Option<&Value>) -> UvTransform {
+    let ext = info.map_or(&Value::Null, |i| &i["extensions"]["KHR_texture_transform"]);
+    let pair = |key: &str, default: f64| [0usize, 1].map(|i| ext[key][i].as_f64().unwrap_or(default));
+    let (offset, scale) = (pair("offset", 0.0), pair("scale", 1.0));
+    let (sin, cos) = ext["rotation"].as_f64().unwrap_or(0.0).sin_cos();
+    [
+        [cos * scale[0], sin * scale[1], offset[0]],
+        [-sin * scale[0], cos * scale[1], offset[1]],
+    ]
+}
+
 /// Optional per-vertex `TEXCOORD_0` (glTF 2.0 "Vertex Attributes": VEC2 as float32, unorm8 or unorm16),
-/// flipped to Sculta's V-up convention so the GLB writer's `1 - v` gives back the file's values.
+/// moved by `xf` (the `KHR_texture_transform` the material's images sample it through) and
+/// flipped to Sculta's V-up convention so the GLB writer's `1 - v` gives back the transformed values.
 /// A layout this reader does not handle (another type, a count that is not POSITION's, no bufferView) drops the UVs.
 fn read_texcoord0(
     prim: &Value,
@@ -468,6 +507,7 @@ fn read_texcoord0(
     buffer_views: &[Value],
     bin: &[u8],
     pos_count: usize,
+    xf: &UvTransform,
 ) -> Result<Option<Vec<[f32; 2]>>, String> {
     let Some(acc_i) = prim.get("attributes").and_then(|a| a.get("TEXCOORD_0")).and_then(|v| v.as_u64()) else {
         return Ok(None);
@@ -520,7 +560,12 @@ fn read_texcoord0(
         (0..count)
             .map(|i| {
                 let base = off + i * stride;
-                [comp(base), 1.0 - comp(base + comp_sz)]
+                let (u, v) = (f64::from(comp(base)), f64::from(comp(base + comp_sz)));
+                let [u, v] = xf.map(|r| {
+                    let t = (r[0] * u + r[1] * v + r[2]) as f32;
+                    if t.is_finite() { t } else { 0.0 }
+                });
+                [u, 1.0 - v]
             })
             .collect(),
     ))
@@ -537,6 +582,14 @@ struct ImageCache {
     budget: usize,
 }
 
+// An extension can override the UV set on the textureInfo.
+fn texture_uv_set(info: &Value) -> u64 {
+    info["extensions"]["KHR_texture_transform"].get("texCoord")
+        .or_else(|| info.get("texCoord"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// The image a glTF `textureInfo` points at, kept as its PNG or JPEG bytes with its sampler.
 /// Dropped (None) when it samples another UV set than `TEXCOORD_0`, lives outside the GLB
 /// binary chunk, or is not PNG or JPEG. `images` keeps one shared copy per glTF image.
@@ -548,7 +601,7 @@ fn read_texture(
     cache: &mut ImageCache,
 ) -> Option<Texture> {
     let info = info?;
-    if info.get("texCoord").and_then(Value::as_u64).unwrap_or(0) != 0 {
+    if texture_uv_set(info) != 0 {
         return None;
     }
     let tex = gltf.get("textures")?.get(usize::try_from(info.get("index")?.as_u64()?).ok()?)?;
@@ -612,11 +665,49 @@ fn rigid_frame(m: [[f64; 4]; 4], yup: bool) -> Option<crate::instancing::Trs> {
     Some(frame)
 }
 
+/// Distinct texture losses from the primitives actually loaded, in encounter order.
+#[derive(Default)]
+pub struct GlbImportWarnings(Vec<&'static str>);
+
+impl GlbImportWarnings {
+    fn record(&mut self, kind: &'static str) {
+        if !self.0.contains(&kind) {
+            self.0.push(kind);
+        }
+    }
+
+    fn material(&mut self, mat: &Value) {
+        if mat.get("normalTexture").is_some() {
+            self.record("normal maps");
+        }
+        if mat.get("occlusionTexture").is_some() {
+            self.record("occlusion maps");
+        }
+        if mat["pbrMetallicRoughness"].get("metallicRoughnessTexture").is_some() {
+            self.record("metallic-roughness maps");
+        }
+    }
+
+    fn dropped_image(&mut self, info: &Value, kind: &'static str) {
+        if texture_uv_set(info) != 0 {
+            self.record("textures sampled from TEXCOORD_1+");
+        } else {
+            self.record(kind);
+        }
+    }
+
+    /// Format one diagnostic after a successful import.
+    pub fn message(&self) -> Option<String> {
+        (!self.0.is_empty()).then(|| format!("GLB features not kept on import: {}", self.0.join(", ")))
+    }
+}
+
 pub(crate) fn read_glb_geometry(
     bytes: &[u8],
     yup_override: Option<bool>,
     separate_parts: bool,
     mut frames: Option<&mut GroupFrames>,
+    warnings: &mut GlbImportWarnings,
 ) -> Result<Vec<(String, String, PolyMesh)>, String> {
     if bytes.len() < 20 {
         return Err("GLB too short".into());
@@ -657,12 +748,18 @@ pub(crate) fn read_glb_geometry(
     // Optional compression can coexist with uncompressed fallback data.
     if let Some(required) = gltf.get("extensionsRequired").and_then(Value::as_array) {
         for name in required.iter().filter_map(Value::as_str) {
-            if matches!(name, "KHR_draco_mesh_compression" | "EXT_meshopt_compression") {
-                return Err(format!(
-                    "GLB requires glTF extension '{name}', which this importer cannot decode. \
-                     Write an uncompressed copy first with `gltf-transform copy in.glb out.glb`."
-                ));
-            }
+            let hint = match name {
+                "KHR_draco_mesh_compression" | "EXT_meshopt_compression" => {
+                    "Write an uncompressed copy first with `gltf-transform copy in.glb out.glb`."
+                }
+                "KHR_meshopt_compression" => {
+                    "Write an uncompressed, optimized copy with `gltfpack -i in.glb -o out.glb -noq`."
+                }
+                _ => continue,
+            };
+            return Err(format!(
+                "GLB requires glTF extension '{name}', which this importer cannot decode. {hint}"
+            ));
         }
     }
 
@@ -829,7 +926,7 @@ pub(crate) fn read_glb_geometry(
     let mut out = PolyMesh::new();
     let mut weld: HashMap<(i64, i64, i64), usize> = HashMap::new();
     let mut weld_quant: Option<f64> = None;
-    let mut mat_map: HashMap<usize, u16> = HashMap::new();
+    let mut mat_map: HashMap<usize, (u16, UvTransform)> = HashMap::new();
     let mut images = ImageCache { images: HashMap::new(), budget: bin.len() };
 
     let mut parts = Vec::new();
@@ -996,16 +1093,14 @@ pub(crate) fn read_glb_geometry(
                 None
             };
 
-            let local_uvs = read_texcoord0(prim, accessors, buffer_views, bin, pos_count)?;
-
-            // Optional PBR material
-            let mat_slot: Option<u16> = prim
+            // Optional PBR material, with the UV transform its images sample TEXCOORD_0 through
+            let mat: Option<(u16, UvTransform)> = prim
                 .get("material")
                 .and_then(|v| v.as_u64())
                 .map(|mi| mi as usize)
                 .and_then(|mi| {
-                    if let Some(&slot) = mat_map.get(&mi) {
-                        return Some(slot);
+                    if let Some(&cached) = mat_map.get(&mi) {
+                        return Some(cached);
                     }
                     let mval = mats_arr?.get(mi)?;
                     let pbr = mval.get("pbrMetallicRoughness");
@@ -1061,9 +1156,27 @@ pub(crate) fn read_glb_geometry(
                     if out.materials.is_empty() {
                         out.materials.push(Material::default());
                     }
-                    let base_color_tex =
-                        read_texture(pbr.and_then(|p| p.get("baseColorTexture")), &gltf, buffer_views, bin, &mut images);
-                    let emissive_tex = read_texture(mval.get("emissiveTexture"), &gltf, buffer_views, bin, &mut images);
+                    warnings.material(mval);
+                    let base_info = pbr.and_then(|p| p.get("baseColorTexture"));
+                    let emissive_info = mval.get("emissiveTexture");
+                    let base_color_tex = read_texture(base_info, &gltf, buffer_views, bin, &mut images);
+                    // Faces hold one UV set, so it takes the transform of the first image kept;
+                    // an emissive image that needs a different one is dropped.
+                    let base_xf = base_color_tex.as_ref().map(|_| texture_transform(base_info));
+                    let emissive_xf = texture_transform(emissive_info);
+                    let emissive_tex = if base_xf.is_none_or(|xf| xf == emissive_xf) {
+                        read_texture(emissive_info, &gltf, buffer_views, bin, &mut images)
+                    } else {
+                        None
+                    };
+                    if let Some(info) = base_info.filter(|_| base_color_tex.is_none()) {
+                        warnings.dropped_image(info, "base-color images");
+                    }
+                    if let Some(info) = emissive_info.filter(|_| emissive_tex.is_none()) {
+                        warnings.dropped_image(info, "emissive images");
+                    }
+                    let uv_xf = base_xf.or_else(|| emissive_tex.as_ref().map(|_| emissive_xf))
+                        .unwrap_or_else(|| texture_transform(None));
                     let slot = out.materials.len() as u16;
                     out.materials.push(Material {
                         name,
@@ -1078,9 +1191,17 @@ pub(crate) fn read_glb_geometry(
                         base_color_tex,
                         emissive_tex,
                     });
-                    mat_map.insert(mi, slot);
-                    Some(slot)
+                    mat_map.insert(mi, (slot, uv_xf));
+                    Some((slot, uv_xf))
                 });
+            let mat_slot = mat.map(|(slot, _)| slot);
+            let uv_xf = mat.map_or(texture_transform(None), |(_, xf)| xf);
+            if prim["attributes"].as_object().is_some_and(|attrs| {
+                attrs.keys().any(|key| key.starts_with("TEXCOORD_") && key != "TEXCOORD_0")
+            }) {
+                warnings.record("extra UV sets TEXCOORD_1+");
+            }
+            let local_uvs = read_texcoord0(prim, accessors, buffer_views, bin, pos_count, &uv_xf)?;
 
             // Read triangle local indices (0..pos_count) so both vertices and COLOR_0 align.
             let local_indices: Vec<usize> = if let Some(idx_acc_i) = prim.get("indices").and_then(|v| v.as_u64()) {
@@ -1294,7 +1415,9 @@ pub fn import_mesh_bytes_with_opts(bytes: &[u8], ext: &str, yup: Option<bool>) -
         "stl" => read_stl_bytes(bytes),
         other => {
             let mut error = format!("unsupported import extension '.{other}' (supported: .glb, .obj, .stl)");
-            if let Some(hint) = step_import_hint(other) {
+            if other == "3mf" {
+                error.push_str(". 3MF is export-only. To reload at the same scale, export .glb from the original model and use the same scene unit.");
+            } else if let Some(hint) = step_import_hint(other) {
                 error.push_str(&format!(". {hint}, then use load(\"part.glb\")"));
             }
             Err(error)

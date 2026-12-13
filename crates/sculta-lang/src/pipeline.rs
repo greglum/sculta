@@ -3141,15 +3141,23 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .map(|value| value.as_bool(&ctx))
                     .transpose()?;
+                let mut warnings = sculta_core::import::GlbImportWarnings::default();
                 if name == "load_solid" {
-                    let parts = self.scene.load_glb_parts(path, yup)
+                    let parts = self.scene.load_glb_parts_with_warnings(path, yup, &mut warnings)
                         .map_err(|e| format!("{ctx}: {e}"))?;
-                    sculta_core::import::union_glb_parts(parts)
-                        .map_err(|e| format!("{ctx}: {e}"))?
+                    let mesh = sculta_core::import::union_glb_parts(parts)
+                        .map_err(|e| format!("{ctx}: {e}"))?;
+                    if let Some(w) = warnings.message() {
+                        self.scene.push_warning(format!("{ctx}: {w}"));
+                    }
+                    mesh
                 } else {
                     let frames = kw.get("frames").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
-                    let names = self.scene.import_glb_scene(path, yup, frames)
+                    let names = self.scene.import_glb_scene_with_warnings(path, yup, frames, &mut warnings)
                         .map_err(|err| self.map_scene_err(&ctx, err))?;
+                    if let Some(w) = warnings.message() {
+                        self.scene.push_warning(format!("{ctx}: {w}"));
+                    }
                     for part in names {
                         self.vars.remove(&part);
                     }
@@ -3168,9 +3176,13 @@ impl<'a> Parser<'a> {
                     .or_else(|| pos.get(1))
                     .map(|v| v.as_bool(&ctx))
                     .transpose()?;
-                self.scene
-                    .load_asset_mesh_with_opts(path_or_key, yup)
-                    .map_err(|e| format!("{ctx}: {e}"))?
+                let mut warnings = sculta_core::import::GlbImportWarnings::default();
+                let mesh = self.scene.load_asset_mesh_with_warnings(path_or_key, yup, &mut warnings)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
+                if let Some(w) = warnings.message() {
+                    self.scene.push_warning(format!("{ctx}: {w}"));
+                }
+                mesh
             }
             _ => {
                 // Some names are both a call and a pipe op (group, anchor): list each once.
@@ -3365,20 +3377,23 @@ impl<'a> Parser<'a> {
         }
         let placements = if let Some(at) = kw.get("at") {
             let pts = at.as_vec3_list(&ctx)?;
-            if pts.len() > MAX_BATCH_POINTS {
-                return Err(format!("{ctx}: at=[...] count {} exceeds limit ({MAX_BATCH_POINTS})", pts.len()));
+            // Lists of tools are nonempty. Each placement uses every tool in the batch.
+            let max_points = MAX_BATCH_POINTS / others.len();
+            if pts.len() > max_points {
+                let count = if others.len() == 1 {
+                    format!("at=[...] count {}", pts.len())
+                } else {
+                    format!("{} tools x {} placements", others.len(), pts.len())
+                };
+                return Err(format!(
+                    "{ctx}: {count} exceeds limit ({MAX_BATCH_POINTS}). \
+                     Split into batches of {max_points} or fewer placements, one call each"
+                ));
             }
             pts
         } else {
             vec![Vec3::ZERO]
         };
-        if placements.len() * others.len() > MAX_BATCH_POINTS {
-            return Err(format!(
-                "{ctx}: {} tools x {} placements exceeds limit ({MAX_BATCH_POINTS})",
-                others.len(),
-                placements.len()
-            ));
-        }
         if placements.len() * others.len() > 1 {
             let tools: Vec<PolyMesh> = placements
                 .iter()

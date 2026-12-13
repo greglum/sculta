@@ -710,6 +710,66 @@
       "kind": "bug",
       "file": "tests/native/hidden-edges.tear.ts",
       "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
+    },
+    {
+      "id": "rail-in-front",
+      "kind": "bug",
+      "file": "tests/native/rail-depth.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAIAAAAAKZDsbw"
+    },
+    {
+      "id": "paint-midpoint",
+      "kind": "bug",
+      "file": "tests/native/perspective-paint.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAIAAAAALbH7-k"
+    },
+    {
+      "id": "pattern-copy-count",
+      "kind": "bug",
+      "file": "tests/pattern-lint.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAQAAAAAOwG2_4"
+    },
+    {
+      "id": "wrapped-obj-quad",
+      "kind": "bug",
+      "file": "tests/obj-continuation.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAIAAAAALbH7-k"
+    },
+    {
+      "id": "atlas-uvs",
+      "kind": "bug",
+      "file": "tests/glb-transform.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAIAAAAALbH7-k"
+    },
+    {
+      "id": "warn-only-dropped",
+      "kind": "bug",
+      "file": "tests/glb-warnings.tear.ts",
+      "token": "tpbt1_VFBCVAEBfm-GeODiGm4BAAEUAAAAAMAMgdg"
+    },
+    {
+      "id": "split-size",
+      "kind": "bug",
+      "file": "tests/batch-guidance.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAHAAAAANvW6jw"
+    },
+    {
+      "id": "3mf-reload-guidance",
+      "kind": "bug",
+      "file": "tests/printing-roundtrip.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAAGAAAAAOPHhZA"
+    },
+    {
+      "id": "usable-export-route",
+      "kind": "bug",
+      "file": "tests/export-suggestions.tear.ts",
+      "token": "tpbt1_VFBCVAEBF5wjsGWDy3sBAAAMAAAAAEYGDww"
+    },
+    {
+      "id": "glb-decoder-KHR_meshopt_compression",
+      "kind": "bug",
+      "file": "tests/glb-compression.tear.ts",
+      "token": "tpbt1_VFBCVAEBKF0RD4F5daIBAAsYAAAAAG1fXf8"
     }
   ]
 }
