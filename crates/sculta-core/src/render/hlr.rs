@@ -19,6 +19,7 @@ struct Tri {
     gu: f64,
     gv: f64,
     sign: f64,
+    near: f64,
 }
 
 /// Uniform 2D grid over view space; each cell lists the triangles whose bounds touch it.
@@ -66,6 +67,7 @@ fn project_triangles(mesh: &PolyMesh, cam: &OrthoCam) -> Vec<Tri> {
                 gu,
                 gv,
                 sign: det.signum(),
+                near: d0.min(d1).min(d2),
             });
         }
     }
@@ -140,6 +142,24 @@ fn occluded_interval(tri: &Tri, a: (f64, f64, f64), b: (f64, f64, f64), tol: f64
     (t1 - t0 > 1e-12).then_some((t0, t1))
 }
 
+/// Merge `[s, e]` into a sorted cover. Gaps of `1e-9` or less are not drawn, so they join.
+/// Returns whether edge parameter `[0, 1]` is fully hidden.
+fn cover_hides_edge(cover: &mut Vec<(f64, f64)>, mut s: f64, mut e: f64) -> bool {
+    let mut i = 0;
+    while i < cover.len() && cover[i].1 + 1e-9 < s {
+        i += 1;
+    }
+    let start = i;
+    while i < cover.len() && cover[i].0 <= e + 1e-9 {
+        s = s.min(cover[i].0);
+        e = e.max(cover[i].1);
+        i += 1;
+    }
+    cover.drain(start..i);
+    cover.insert(start, (s, e));
+    cover.len() == 1 && cover[0].0 <= 1e-9 && cover[0].1 >= 1.0 - 1e-9
+}
+
 /// Visible 3D sub-segments of `edges` as seen through `cam`. Output follows input order and, within
 /// an edge, increasing parameter, so repeated calls give identical results.
 pub(super) fn visible_segments(mesh: &PolyMesh, cam: &OrthoCam, edges: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
@@ -156,11 +176,16 @@ pub(super) fn visible_segments(mesh: &PolyMesh, cam: &OrthoCam, edges: &[(Vec3, 
     if tris.is_empty() {
         return edges.to_vec();
     }
-    let grid = build_grid(&tris);
+    let mut grid = build_grid(&tris);
+    // Closer triangles first in each cell, so a front face can hide an edge before the rear ones are tested.
+    for cell in &mut grid.cells {
+        cell.sort_unstable_by(|&i, &j| tris[i as usize].near.total_cmp(&tris[j as usize].near));
+    }
     let (depth_eps, tol) = (1e-6 * depth_scale, 1e-12 * uv_scale * uv_scale);
     let mut seen = vec![u32::MAX; tris.len()];
     let mut out = Vec::with_capacity(edges.len());
     let mut occluded: Vec<(f64, f64)> = Vec::new();
+    let mut cover: Vec<(f64, f64)> = Vec::new();
 
     'edge: for (ei, &(pa, pb)) in edges.iter().enumerate() {
         let a = (pa.dot(cam.right), pa.dot(cam.up), pa.dot(cam.fwd));
@@ -171,16 +196,21 @@ pub(super) fn visible_segments(mesh: &PolyMesh, cam: &OrthoCam, edges: &[(Vec3, 
             continue;
         }
         occluded.clear();
+        cover.clear();
+        let edge_far = a.2.max(b.2) + depth_eps;
         let (cu0, cu1, cv0, cv1) = grid.range(lo, hi);
         for cv in cv0..=cv1 {
             for cu in cu0..=cu1 {
                 for &ti in &grid.cells[cv * grid.n + cu] {
+                    if tris[ti as usize].near > edge_far {
+                        break;
+                    }
                     if seen[ti as usize] == ei as u32 {
                         continue;
                     }
                     seen[ti as usize] = ei as u32;
                     if let Some(iv) = occluded_interval(&tris[ti as usize], a, b, tol, depth_eps) {
-                        if iv == (0.0, 1.0) {
+                        if cover_hides_edge(&mut cover, iv.0, iv.1) {
                             continue 'edge;
                         }
                         occluded.push(iv);
